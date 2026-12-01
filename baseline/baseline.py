@@ -45,7 +45,7 @@ def set_run_info(
     extra_info["exec command"] = exec_command
     extra_info["python version"] = sys.version
     try:
-        extra_info["git hash"] = subprocess.check_output(["git", "rev-parse", "HEAD"])
+        extra_info["git hash"] = subprocess.check_output(["git", "rev-parse", "HEAD"]).strip()
     except subprocess.CalledProcessError:
         extra_info["git hash"] = "Not in git repo"
 
@@ -55,7 +55,7 @@ def set_run_info(
         hash_file = os.path.join(rs_path, "../", ".git/refs/heads/main")
         extra_info["rubin_scheduler git hash"] = subprocess.check_output(
             ["cat", hash_file]
-        )
+        ).strip()
     except subprocess.CalledProcessError:
         pass
     try:
@@ -63,9 +63,11 @@ def set_run_info(
         hash_file = os.path.join(rs_path, "../", ".git/refs/heads/main")
         extra_info["lsst_survey_sim git hash"] = subprocess.check_output(
             ["cat", hash_file]
-        )
+        ).strip()
     except subprocess.CalledProcessError:
         pass
+
+    extra_info["lsst_survey_sim version"] = lsst_survey_sim.__version__
 
     # Use the filename of the script to name the output database
     if dbroot is None:
