@@ -6,6 +6,7 @@ import sys
 import numpy as np
 import numpy.typing as npt
 import rubin_scheduler
+import lsst_survey_sim
 from lsst_survey_sim.lsst_support import survey_times
 from rubin_scheduler.scheduler import sim_runner
 from rubin_scheduler.scheduler.model_observatory import ModelObservatory
@@ -53,6 +54,14 @@ def set_run_info(
         rs_path = rubin_scheduler.__path__[0]
         hash_file = os.path.join(rs_path, "../", ".git/refs/heads/main")
         extra_info["rubin_scheduler git hash"] = subprocess.check_output(
+            ["cat", hash_file]
+        )
+    except subprocess.CalledProcessError:
+        pass
+    try:
+        rs_path = lsst_survey_sim.__path__[0]
+        hash_file = os.path.join(rs_path, "../", ".git/refs/heads/main")
+        extra_info["lsst_survey_sim git hash"] = subprocess.check_output(
             ["cat", hash_file]
         )
     except subprocess.CalledProcessError:
