@@ -6,20 +6,29 @@ import sys
 import numpy as np
 import numpy.typing as npt
 import rubin_scheduler
+import sqlite3
+import pandas as pd
 import lsst_survey_sim
+from astropy.time import Time
 from lsst_survey_sim.lsst_support import survey_times
 from rubin_scheduler.scheduler import sim_runner
 from rubin_scheduler.scheduler.model_observatory import ModelObservatory
 from rubin_scheduler.scheduler.schedulers import CoreScheduler, SimpleBandSched
 from rubin_scheduler.scheduler.targetofo import gen_all_events
-from rubin_scheduler.scheduler.utils import ObservationArray
+from rubin_scheduler.scheduler.utils import (
+    ObservationArray,
+    SchemaConverter,
+    restore_scheduler,
+)
 from rubin_scheduler.utils import DEFAULT_NSIDE, mjd2dayobs
+from rubin_nights.rubin_sim_addons import consdb_to_opsim
 
 from fbs_config_lsst_survey import get_scheduler, SURVEY_START_MJD
 
 # Be able to run offline. Maybe wrap so it checks and runs
 # if needed.
 from astropy.utils.iers import conf
+
 conf.auto_max_age = None
 
 EXPECTED_WAIT_SETTLE = 3.0
@@ -45,7 +54,9 @@ def set_run_info(
     extra_info["exec command"] = exec_command
     extra_info["python version"] = sys.version
     try:
-        extra_info["git hash"] = subprocess.check_output(["git", "rev-parse", "HEAD"]).strip()
+        extra_info["git hash"] = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"]
+        ).strip()
     except subprocess.CalledProcessError:
         extra_info["git hash"] = "Not in git repo"
 
@@ -85,7 +96,7 @@ def make_observatory(
     readtime: float = 3.07,
     band_changetime: float = 120.0,
     new_downtime_ndays=3700,
-    cloud_offset_year: float = 7.,
+    cloud_offset_year: float = 7.0,
 ):
 
     survey_info = survey_times(
@@ -177,6 +188,10 @@ def sched_argparser() -> argparse.ArgumentParser:
         help="Directory for scheduler snapshots.",
     )
 
+    parser.add_argument(
+        "--load_visits", type=str, default="science_visits_20260629_20261217.db"
+    )
+
     return parser
 
 
@@ -185,11 +200,16 @@ if __name__ == "__main__":
     parser = sched_argparser()
     args = parser.parse_args()
 
+    if len(args.load_visits) > 0:
+        tag="midstart_"
+    else:
+        tag="fullsim_"
+
     dbroot = args.dbroot
     out_dir = args.out_dir
     fileroot, extra_info = set_run_info(
         dbroot=dbroot,
-        file_end="v5.4.0b_",
+        file_end=tag+"v5.4.0b_",
         out_dir=out_dir,
     )
     years = np.round(args.survey_length / 365.25)
@@ -202,17 +222,50 @@ if __name__ == "__main__":
         scale=too_scale,
         nside=nside,
         mjd_start=SURVEY_START_MJD,
-        mjd_end=SURVEY_START_MJD + np.max([365.25*10, args.survey_length]),
+        mjd_end=SURVEY_START_MJD + np.max([365.25 * 10, args.survey_length]),
     )
 
     observatory = make_observatory(
         sim_to_o=sim_ToOs, new_downtime_ndays=args.survey_length
     )
 
+    survey_length = args.survey_length
+
+
+    if len(args.load_visits) > 0:
+        # Load previous visits. Should be in opsim format.
+        con = sqlite3.connect(args.load_visits)
+        df = pd.read_sql("select * from observations;", con)
+        con.close()
+
+        # Convert opsim to scheduler obs
+        sc = SchemaConverter()
+        obs = sc.opsimdf2obs(df)
+
+        # Override the summit ID
+        obs["ID"] = np.arange(obs["ID"].size, dtype=int)
+        # Patch any bad fwhm
+        fwhm_nan = ~np.isfinite(obs["FWHMeff"])
+        obs["FWHMeff"][fwhm_nan] = np.nanmean(obs["FWHMeff"])
+        # Make sure night column is good to go
+        obs["night"] = np.floor(
+            (
+                Time(obs["mjd"], format="mjd", scale="tai")
+                - Time(SURVEY_START_MJD, format="mjd")
+            ).jd
+        ).astype(int)
+
+        scheduler, observatory = restore_scheduler(1e9, scheduler, observatory, obs)
+
+        # If we are running for more than a year, take off
+        # the starting observation time.
+        if survey_length > 365:
+            survey_length -= np.max(obs["night"])
+
     observatory, scheduler, observations = run_sched(
         scheduler,
         observatory,
-        survey_length=args.survey_length,
+        survey_length=survey_length,
         nside=nside,
         filename=filename,
         verbose=args.verbose,

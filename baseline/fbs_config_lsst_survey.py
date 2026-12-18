@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # This file is part of ts_config_scheduler.
 #
-# Developed for Vera C. Rubin Observatory Telescope and Site Systems.
+# Developed for the Vera C. Rubin Observatory Telescope and Site Systems.
 # This product includes software developed by the LSST Project
 # (https://www.lsst.org).
 # See the COPYRIGHT file at the top-level directory of this distribution
@@ -14,11 +14,11 @@
 #
 # This program is distributed in the hope that it will be useful,
 # but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
 # GNU General Public License for more details.
 #
 # You should have received a copy of the GNU General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+# along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 __all__ = ("get_scheduler",)
 
@@ -31,7 +31,7 @@ import too_surveys as too_surveys
 import numpy as np
 import rubin_scheduler.scheduler.basis_functions as bf
 import rubin_scheduler.scheduler.detailers as detailers
-from lsst_ddf_presched import read_ddf_obs_array
+from lsst.ts.fbs.utils.maintel.lsst_ddf_presched import read_ddf_obs_array
 from rubin_scheduler.scheduler.schedulers import BaseQueueManager, CoreScheduler
 from rubin_scheduler.scheduler.surveys import ScriptedSurvey
 from rubin_scheduler.utils import DEFAULT_NSIDE
@@ -43,7 +43,6 @@ SURVEY_START_MJD = lsst_footprints.SURVEY_START_MJD
 def generate_qm(
     rot_tel_pos_limits: tuple[float, float] = CAMERA_ROT_LIMITS,
     nside: int = DEFAULT_NSIDE,
-    cloud_limit: float = 1.5,
 ) -> BaseQueueManager:
     """Generate a QueueManager object."""
 
@@ -53,12 +52,11 @@ def generate_qm(
     detailer_list.append(detailers.RotspUpdateDetailer(rot_limits=rot_tel_pos_limits))
     bf_list = []
     # This should get zenith masked without having to recalculate alt/az.
-    bf_list.append(bf.SlewtimeBasisFunction())
-    # Do not observe into any clouds currently at the pointing.
-    bf_list.append(
-        bf.MaskCloudMapBasisFunction(nside=nside, extinction_limit=cloud_limit)
-    )
+    bf_list.append(bf.SlewtimeBasisFunction(nside=nside))
 
+    # The `check_clouds` flag indicates if the `extinction_limit` in
+    # the ObservationArray should be used to veto observations where
+    # the (DREAM) cloud extinction exceeds the specified limit.
     qm = BaseQueueManager(
         detailers=detailer_list, basis_functions=bf_list, check_clouds=True
     )
@@ -130,7 +128,6 @@ def get_scheduler(for_simulation=False) -> tuple[int, CoreScheduler]:
         "read_approx": 3.07,
         "flush_time": 30.0,
         "smoothing_kernel": None,
-        "nside": nside,
         "seed": 42,
         "twilight_scale": True,
         "check_scheduled": True,
@@ -212,7 +209,7 @@ def get_scheduler(for_simulation=False) -> tuple[int, CoreScheduler]:
         detailers.BandSortDetailer(),
         detailers.LabelRegionsAndDDFs(),
         detailers.TruncatePreTwiDetailer(),
-        detailers.ExtinctionLimitDetailer(extinction_limit=too_extinction),
+        detailers.ExtinctionLimitDetailer(extinction_limit=ddf_extinction),
     ]
 
     # For the DDFs, keep the standard max alt (no slew),
@@ -248,9 +245,9 @@ def get_scheduler(for_simulation=False) -> tuple[int, CoreScheduler]:
     ]
     # This hash is provided by the script that
     # generates the pre-computed obs_array.
-    # Execute that script (in ts_fbs_utils/Scheduler/ddf_gen)
+    # Execute ts_config_scheduler/Scheduler/ddf_gen/lsst_ddf_gen_block_*.py
     # and paste the provided value here.
-    expected_hex_digest = "c9c9394"
+    expected_hex_digest = "a3ace9b"
     obs_array = read_ddf_obs_array(expected_hex_digest)
     ddfs[0].set_script(obs_array)
 
@@ -279,6 +276,7 @@ def get_scheduler(for_simulation=False) -> tuple[int, CoreScheduler]:
             exptimes=exptime,
             science_program=science_program,
             standard_mask_params=standard_mask_params,
+            extinction_limit=2.0,
             ignore_obs=roman_ignore,
         ),
         roman_surveys.gen_roman_off_season(
@@ -290,6 +288,7 @@ def get_scheduler(for_simulation=False) -> tuple[int, CoreScheduler]:
             exptimes=exptime,
             science_program=science_program,
             standard_mask_params=standard_mask_params,
+            extinction_limit=1.8,
             ignore_obs=roman_ignore,
         ),
     ]
@@ -299,12 +298,47 @@ def get_scheduler(for_simulation=False) -> tuple[int, CoreScheduler]:
     template_mask_params = copy.deepcopy(standard_mask_params)
     template_mask_params["max_alt"] = min(blob_max_alt, standard_mask_params["max_alt"])
 
-    band1s = ["u", "g", "g", "r", "r", "i", "r", "z", "y"]
-    band2s = ["u", "g", "r", "r", "i", "z", "z", "y", "y"]
+    band1s = ["u", "g", "g", "z", "y"]
+    band2s = ["u", "g", "r", "y", "y"]
+    fast_band1s = [
+        "r",
+        "r",
+        "i",
+        "r",
+    ]
+    fast_band2s = [
+        "r",
+        "i",
+        "z",
+        "z",
+    ]
+
+    # Fast bands (6 asap ending by year 2)
+    # No island cleanup, let it happen in slow year2
+    fast_template_surveys = lsst_surveys.gen_template_surveys(
+        template_fp,
+        nside=nside,
+        band1s=fast_band1s,
+        band2s=fast_band2s,
+        seeing_fwhm_max_zenith=fwhm_template_max_zenith,
+        median_cloud_limit=2.0,
+        extinction_limit=1.0,
+        camera_rot_limits=camera_rot_limits,
+        exptime=template_exptime,
+        u_exptime=u_template_exptime,
+        n_obs_template={"u": 6, "g": 6, "r": 6, "i": 6, "z": 6, "y": 6},
+        night_min=0,
+        night_max=365,
+        additional_area_limits=(),
+        extra_HA_mins=(),
+        extra_HA_maxes=(),
+        science_program=science_program,
+        blob_survey_params=blob_survey_params,
+        standard_mask_params=template_mask_params,
+    )
 
     # In year 1, only use the default large area
     # limit.
-
     template_surveys_y1 = lsst_surveys.gen_template_surveys(
         template_fp,
         nside=nside,
@@ -319,6 +353,7 @@ def get_scheduler(for_simulation=False) -> tuple[int, CoreScheduler]:
         n_obs_template={"u": 3, "g": 3, "r": 3, "i": 3, "z": 3, "y": 3},
         night_min=0,
         night_max=365,
+        # No 'island' cleanup in year 1
         additional_area_limits=(),
         extra_HA_mins=(),
         extra_HA_maxes=(),
@@ -326,6 +361,9 @@ def get_scheduler(for_simulation=False) -> tuple[int, CoreScheduler]:
         blob_survey_params=blob_survey_params,
         standard_mask_params=template_mask_params,
     )
+
+    band1s = ["u", "g", "g", "r", "r", "i", "r", "z", "y"]
+    band2s = ["u", "g", "r", "r", "i", "z", "z", "y", "y"]
 
     # In year 2, use the additional limits to fill small
     # islands that have not yet reached 6 template images
@@ -347,7 +385,7 @@ def get_scheduler(for_simulation=False) -> tuple[int, CoreScheduler]:
         blob_survey_params=blob_survey_params,
         standard_mask_params=template_mask_params,
     )
-    template_surveys = template_surveys_y1 + template_surveys_y2
+    template_surveys = fast_template_surveys + template_surveys_y1 + template_surveys_y2
 
     # Set up long gaps (triplets) survey.
     # Modify the max alt.
@@ -367,7 +405,7 @@ def get_scheduler(for_simulation=False) -> tuple[int, CoreScheduler]:
         extinction_limit=2.0,
         science_program=science_program,
         blob_survey_params=blob_survey_params,
-        standard_mask_params=standard_mask_params,
+        standard_mask_params=long_gaps_mask_params,
     )
 
     # Define the standard pairs during the night survey.
@@ -434,7 +472,7 @@ def get_scheduler(for_simulation=False) -> tuple[int, CoreScheduler]:
         greedy,
     ]
 
-    qm = generate_qm()
+    qm = generate_qm(rot_tel_pos_limits=camera_rot_limits, nside=nside)
 
     # Combine into CoreScheduler
     scheduler = CoreScheduler(

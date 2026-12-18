@@ -73,7 +73,6 @@ BLOB_SURVEY_PARAMS_DEFAULTS = {
     "read_approx": 3.07,
     "flush_time": 30.0,
     "smoothing_kernel": None,
-    "nside": DEFAULT_NSIDE,
     "seed": 42,
     "twilight_scale": True,
     "check_scheduled": True,
@@ -372,7 +371,7 @@ def gen_template_surveys(
     seeing_fwhm_max_zenith: dict = SEEING_FWHM_MAX_ZENITH_DEFAULT,
     median_cloud_limit: float = 1.5,
     band1s: list[str] = ["u", "g", "r", "i", "z", "y"],
-    band2s: list[str] = ["u", "g", "r", "i", "z", "y"],
+    band2s: list[str] | None | list[None] = ["u", "g", "r", "i", "z", "y"],
     dark_only: list[str] = ["u", "g"],
     ignore_obs: str | list[str] = ["DD", "twilight_near_sun"],
     camera_rot_limits: tuple[float, float] = CAMERA_ROT_LIMITS,
@@ -425,7 +424,7 @@ def gen_template_surveys(
         survey infeasible. Only applies if DREAM data available.
     band1s : `list` [`str`]
         The bandnames for the first band in a pair.
-    band2s : `list` of `str`
+    band2s : `list` [`str`] or None
         The band names for the second in the pair (None if unpaired).
     dark_only : `list` [ `str` ]
         The bands to only attempt during dark-time.
@@ -454,20 +453,20 @@ def gen_template_surveys(
         The minimum HA to consider when considering template area.
     HA_max : `float`
         The maximum HA to consider when considering template area.
-    additional_area_required : `list` [ `float` ]
+    additional_area_limits : `tuple` [ `float` ]
         If the original area_required is not met, then allow a fallback
-        to a second (smaller) area that will meet  the additional_HA
+        to a second (smaller) area that will meet the additional_HA
         specifications. This enables acquiring templates on small areas
         that did not fit into the original larger area coverage.
         Square degrees.
-    extra_HA_mins : `float`
-        When cleaning up the smaller area, additional_area_required,
+    extra_HA_mins : `tuple` [ `float` ]
+        When cleaning up the smaller area, additional_area_limits,
         these small areas must fall within these HA requirements.
-        Should be same length as additional_area_required.
-    extra_HA_maxes : `float`
-        When cleaning up the smaller area, additional_area_required,
+        Should be same length as additional_area_limits.
+    extra_HA_maxes : `tuple` [ `float` ]
+        When cleaning up the smaller area, additional_area_limits,
         these small areas must fall within these HA requirements.
-        Should be same length as additional_area_required.
+        Should be same length as additional_area_limits.
     night_min : `int`
         The minimum number of nights after survey start to acquire templates.
     night_max : `int`
@@ -495,7 +494,7 @@ def gen_template_surveys(
         useful for setting the number of pointings to schedule within
         pair_time.
     standard_mask_params : `dict` or None
-        A dictionary of additional kwargs to mass to the standard masks.
+        A dictionary of additional kwargs to pass to the standard masks.
     pair_pad : `float`
         How much extra time (in minutes) to pad above the necessary pair time
         for shadow basis function.
@@ -506,6 +505,9 @@ def gen_template_surveys(
 
     if blob_survey_params is None:
         blob_survey_params = BLOB_SURVEY_PARAMS_DEFAULTS
+    # Dither templates on every call (unless overridden) and make sure
+    # the survey nside matches the basis functions.
+    blob_survey_params = {"dither": "call", **blob_survey_params, "nside": nside}
 
     if standard_mask_params is None:
         standard_mask_params = {}
@@ -525,6 +527,11 @@ def gen_template_surveys(
         standard_mask_params["shadow_minutes"] = shadow_minutes
 
     surveys = []
+
+    if band2s is None:
+        band2s = [None] * len(band1s)
+    if len(band1s) != len(band2s):
+        raise ValueError("band1s and band2s must be the same length.")
 
     for bandname, bandname2 in zip(band1s, band2s):
 
@@ -550,7 +557,8 @@ def gen_template_surveys(
         # For the bandpasses in use in this template survey,
         # find the seeing_fwhm_max using the minimum value for these bands.
         zenith_fwhm_max = min(
-            seeing_fwhm_max_zenith[bandname], seeing_fwhm_max_zenith[bandname2]
+            seeing_fwhm_max_zenith.get(bandname, SEEING_FWHM_MAX_ZENITH_DEFAULT["r"]),
+            seeing_fwhm_max_zenith.get(bandname2, SEEING_FWHM_MAX_ZENITH_DEFAULT["r"]),
         )
         # Calculate the seeing_fwhm_max array for the templates,
         # allowing for declination dependence.
@@ -586,9 +594,8 @@ def gen_template_surveys(
         # Need a once in night mask, so we spread epochs across many nights.
         bfs.append((bf.NInNightMaskBasisFunction(n_limit=1, nside=nside), 0.0))
 
-        # If u or g, only when moon is down and outside of twilight.
+        # If u or g, only when moon is down (twilight is already masked).
         if bandname in dark_only:
-            bfs.append((bf.NotTwilightBasisFunction(), 0.0))
             bfs.append((bf.MoonAltLimitBasisFunction(alt_limit=-5), 0.0))
 
         # Limit to particular time period.
@@ -663,8 +670,12 @@ def gen_template_surveys(
                 bf.RevHaMaskBasisFunction(ha_min=ha_min, ha_max=ha_max, nside=nside)
             )
 
-        survey_name = "templates %s%s" % (bandname, bandname2)
-        observation_reason = f"template_blob_{bandname}{bandname2}_{pair_time:.1f}"
+        if bandname2 is None:
+            survey_name = "template_%s" % (bandname)
+            observation_reason = f"template_{bandname}_{pair_time:.1f}"
+        else:
+            survey_name = "templates %s%s" % (bandname, bandname2)
+            observation_reason = f"template_blob_{bandname}{bandname2}_{pair_time:.1f}"
 
         surveys.append(
             BlobPairsSurvey(
@@ -674,7 +685,6 @@ def gen_template_surveys(
                 bandname2=bandname2,
                 exptime=exptime,
                 ideal_pair_time=pair_time,
-                dither="call",
                 max_radius_peak=max_radius_peak,
                 survey_name=survey_name,
                 science_program=science_program,
@@ -696,7 +706,7 @@ def blob_for_long(
     footprints: Footprints,
     nside: int = DEFAULT_NSIDE,
     band1s: list[str] = ["g"],
-    band2s: list[str] = ["i"],
+    band2s: list[str] | None | list[None] = ["i"],
     ignore_obs: str | list[str] = ["DD", "twilight_near_sun", "ToO"],
     camera_rot_limits: tuple[float, float] = CAMERA_ROT_LIMITS,
     exptime: float = EXPTIME,
@@ -781,7 +791,7 @@ def blob_for_long(
         useful for setting the number of pointings to schedule within
         pair_time.
     standard_mask_params : `dict` or None
-        A dictionary of additional kwargs to mass to the standard masks.
+        A dictionary of additional kwargs to pass to the standard masks.
     pair_pad : `float`
         How much extra time to pad above the necessary pair time
         for shadow basis function.
@@ -789,6 +799,8 @@ def blob_for_long(
 
     if blob_survey_params is None:
         blob_survey_params = BLOB_SURVEY_PARAMS_DEFAULTS
+    # Make sure the survey nside matches the basis functions.
+    blob_survey_params = {**blob_survey_params, "nside": nside}
     if standard_mask_params is None:
         standard_mask_params = {}
         standard_mask_params["nside"] = nside
@@ -808,6 +820,11 @@ def blob_for_long(
 
     surveys = []
 
+    if band2s is None:
+        band2s = [None] * len(band1s)
+    if len(band1s) != len(band2s):
+        raise ValueError("band1s and band2s must be the same length.")
+
     for bandname, bandname2 in zip(band1s, band2s):
 
         # Detailers.
@@ -818,15 +835,18 @@ def blob_for_long(
             )
         )
         detailer_list.append(detailers.CloseAltDetailer())
-        detailer_list.append(
-            detailers.BandNexp(bandname="u", nexp=1, exptime=u_exptime)
-        )
         detailer_list.append(detailers.LabelRegionsAndDDFs())
         if extinction_limit is not None:
             # Add extinction_limit detailer for cloud masking in queue_manager.
             detailer_list.append(
                 detailers.ExtinctionLimitDetailer(extinction_limit=extinction_limit)
             )
+        if bandname2 is not None:
+            detailer_list.append(detailers.TakeAsPairsDetailer(bandname=bandname2))
+        # The BandNexp detailer must be after TakeAsPairsDetailer
+        detailer_list.append(
+            detailers.BandNexp(bandname="u", nexp=1, exptime=u_exptime)
+        )
 
         # List to hold tuples of (basis_function_object, weight)
         bfs = []
@@ -883,11 +903,15 @@ def blob_for_long(
             survey_name = "blob_long, %s" % bandname
         else:
             survey_name = "blob_long, %s%s" % (bandname, bandname2)
-        if bandname2 is not None:
-            detailer_list.append(detailers.TakeAsPairsDetailer(bandname=bandname2))
 
-        if observation_reason is None:
-            observation_reason = f"triplet_pairs_{bandname}{bandname2}_{pair_time:.1f}"
+        if observation_reason is not None:
+            survey_observation_reason = observation_reason
+        elif bandname2 is None:
+            survey_observation_reason = f"triplet_pairs_{bandname}_{pair_time:.1f}"
+        else:
+            survey_observation_reason = (
+                f"triplet_pairs_{bandname}{bandname2}_{pair_time:.1f}"
+            )
 
         surveys.append(
             BlobSurvey(
@@ -902,7 +926,7 @@ def blob_for_long(
                 nexp=1,
                 detailers=detailer_list,
                 science_program=science_program,
-                observation_reason=observation_reason,
+                observation_reason=survey_observation_reason,
                 **blob_survey_params,
             )
         )
@@ -981,7 +1005,7 @@ def gen_long_gaps_survey(
         useful for setting the number of pointings to schedule within
         pair_time.
     standard_mask_params : `dict` or None
-        A dictionary of additional kwargs to mass to the standard masks.
+        A dictionary of additional kwargs to pass to the standard masks.
     pair_pad : `float`
         How much extra time to pad above the necessary pair time
         for shadow basis function.
@@ -1090,7 +1114,7 @@ def gen_greedy_surveys(
         The HEALpix nside to use
     bands : `list` [ `str` ]
         Bands in which to generate greedy surveys.
-        Default ['r', 'i', 'z', 'y'].
+        Default ['u', 'g', 'r', 'i', 'z', 'y'].
     dark_only : `list` [`str`]
         These bandpasses should only execute during times when the moon
         is down and it is not twilight.
@@ -1127,7 +1151,7 @@ def gen_greedy_surveys(
     science_program : `str`
         The science_program to use for visits from these surveys.
     standard_mask_params : `dict` or None
-        A dictionary of additional kwargs to mass to the standard masks.
+        A dictionary of additional kwargs to pass to the standard masks.
     """
     # Define the extra parameters that are used in the greedy survey. I
     # think these are fairly set, so no need to promote to utility func kwargs
@@ -1207,14 +1231,12 @@ def gen_greedy_surveys(
             bfs.append((m, 0))
         # Add cloud extinction mask.
         if extinction_limit is not None:
-            (
-                bfs.append(
-                    (
-                        bf.MaskCloudMapBasisFunction(
-                            nside=nside, extinction_limit=extinction_limit
-                        ),
-                        0,
-                    )
+            bfs.append(
+                (
+                    bf.MaskCloudMapBasisFunction(
+                        nside=nside, extinction_limit=extinction_limit
+                    ),
+                    0,
                 )
             )
 
@@ -1252,7 +1274,7 @@ def generate_blobs(
         "i",
         "z",
     ],
-    band2s: list[str] = [
+    band2s: list[str] | None | list[None] = [
         "g",
         "r",
         "r",
@@ -1269,7 +1291,7 @@ def generate_blobs(
     max_pair_time: float = 40.0,
     m5_weight: float = 6.0,
     apply_clouds_m5: bool = True,
-    extinction_limit: float = 2.0,
+    extinction_limit: float | None = 2.0,
     footprint_weight: float = 1.5,
     slewtime_weight: float = 3.0,
     stayband_weight: float = 3.0,
@@ -1294,7 +1316,7 @@ def generate_blobs(
         The HEALpix nside to use. Default to DEFAULT_NSIDE.
     band1s : `list` [`str`]
         The bandnames for the first band in a pair.
-    band2s : `list` of `str`
+    band2s : `list` [`str`] or None
         The band names for the second in the pair (None if unpaired).
     ignore_obs : `str` or `list` of `str`
         Ignore observations by surveys that include the given substring(s).
@@ -1350,19 +1372,24 @@ def generate_blobs(
         useful for setting the number of pointings to schedule within
         pair_time.
     standard_mask_params : `dict` or None
-        A dictionary of additional kwargs to mass to the standard masks.
+        A dictionary of additional kwargs to pass to the standard masks.
     pair_pad : `float`
         Padding to add to shadow mask. Default 5 (minutes).
     """
     if blob_survey_params is None:
         blob_survey_params = BLOB_SURVEY_PARAMS_DEFAULTS
+    # Make sure the survey nside matches the basis functions.
+    blob_survey_params = {**blob_survey_params, "nside": nside}
 
     if standard_mask_params is None:
         standard_mask_params = {"nside": nside}
     else:
         standard_mask_params = copy.deepcopy(standard_mask_params)
 
-    shadow_minutes = pair_time * 2 + pair_pad
+    if band2s is None:
+        shadow_minutes = pair_time + pair_pad
+    else:
+        shadow_minutes = pair_time * 2 + pair_pad
     if (
         "shadow_minutes" not in standard_mask_params
         or standard_mask_params["shadow_minutes"] < shadow_minutes
@@ -1370,6 +1397,11 @@ def generate_blobs(
         standard_mask_params["shadow_minutes"] = shadow_minutes
 
     surveys = []
+
+    if band2s is None:
+        band2s = [None] * len(band1s)
+    if len(band1s) != len(band2s):
+        raise ValueError("band1s and band2s must be the same length.")
 
     for bandname, bandname2 in zip(band1s, band2s):
 
@@ -1381,16 +1413,19 @@ def generate_blobs(
             )
         )
         detailer_list.append(detailers.CloseAltDetailer())
-        if (bandname == "u") | (bandname2 == "u"):
-            detailer_list.append(
-                detailers.BandNexp(bandname="u", nexp=1, exptime=u_exptime)
-            )
         detailer_list.append(detailers.FlushForSchedDetailer())
         detailer_list.append(detailers.LabelRegionsAndDDFs())
         if extinction_limit is not None:
             # Add extinction_limit detailer for cloud masking in queue_manager.
             detailer_list.append(
                 detailers.ExtinctionLimitDetailer(extinction_limit=extinction_limit)
+            )
+        if bandname2 is not None:
+            detailer_list.append(detailers.TakeAsPairsDetailer(bandname=bandname2))
+        # The BandNexp detailer must be after TakeAsPairsDetailer.
+        if (bandname == "u") | (bandname2 == "u"):
+            detailer_list.append(
+                detailers.BandNexp(bandname="u", nexp=1, exptime=u_exptime)
             )
 
         # List to hold tuples of (basis_function_object, weight)
@@ -1422,53 +1457,36 @@ def generate_blobs(
         )
 
         # Get some high quality FWHM images each season, for deblending.
-        if bandname2 is not None:
-            if bandname in list(good_seeing.keys()):
-                bfs.append(
-                    (
-                        bf.NGoodSeeingBasisFunction(
-                            bandname=bandname,
-                            nside=nside,
-                            mjd_start=SURVEY_START_MJD,
-                            footprint=footprints.get_footprint(bandname),
-                            n_obs_desired=good_seeing[bandname],
-                            seeing_fwhm_max=seeing_fwhm_best,
-                            m5_penalty_max=m5_penalty_max,
-                        ),
-                        good_seeing_weight,
-                    )
+        if bandname in list(good_seeing.keys()):
+            bfs.append(
+                (
+                    bf.NGoodSeeingBasisFunction(
+                        bandname=bandname,
+                        nside=nside,
+                        mjd_start=SURVEY_START_MJD,
+                        footprint=footprints.get_footprint(bandname),
+                        n_obs_desired=good_seeing[bandname],
+                        seeing_fwhm_max=seeing_fwhm_best,
+                        m5_penalty_max=m5_penalty_max,
+                    ),
+                    good_seeing_weight,
                 )
-            if bandname2 in list(good_seeing.keys()):
-                bfs.append(
-                    (
-                        bf.NGoodSeeingBasisFunction(
-                            bandname=bandname2,
-                            nside=nside,
-                            mjd_start=SURVEY_START_MJD,
-                            footprint=footprints.get_footprint(bandname2),
-                            n_obs_desired=good_seeing[bandname2],
-                            seeing_fwhm_max=seeing_fwhm_best,
-                            m5_penalty_max=m5_penalty_max,
-                        ),
-                        good_seeing_weight,
-                    )
+            )
+        if bandname2 is not None and bandname2 in list(good_seeing.keys()):
+            bfs.append(
+                (
+                    bf.NGoodSeeingBasisFunction(
+                        bandname=bandname2,
+                        nside=nside,
+                        mjd_start=SURVEY_START_MJD,
+                        footprint=footprints.get_footprint(bandname2),
+                        n_obs_desired=good_seeing[bandname2],
+                        seeing_fwhm_max=seeing_fwhm_best,
+                        m5_penalty_max=m5_penalty_max,
+                    ),
+                    good_seeing_weight,
                 )
-        else:
-            if bandname in list(good_seeing.keys()):
-                bfs.append(
-                    (
-                        bf.NGoodSeeingBasisFunction(
-                            bandname=bandname,
-                            nside=nside,
-                            mjd_start=SURVEY_START_MJD,
-                            footprint=footprints.get_footprint(bandname),
-                            n_obs_desired=good_seeing[bandname],
-                            seeing_fwhm_max=seeing_fwhm_best,
-                            m5_penalty_max=m5_penalty_max,
-                        ),
-                        good_seeing_weight,
-                    )
-                )
+            )
 
         # Make sure we respect scheduled observations
         bfs.append((bf.TimeToScheduledBasisFunction(time_needed=scheduled_respect), 0))
@@ -1496,11 +1514,9 @@ def generate_blobs(
 
         # Set survey name
         if bandname2 is None:
-            survey_name = "pair_%i, %s" % (pair_time, bandname)
+            survey_name = "pair_%i %s" % (pair_time, bandname)
         else:
-            survey_name = "pair_%i, %s%s" % (pair_time, bandname, bandname2)
-        if bandname2 is not None:
-            detailer_list.append(detailers.TakeAsPairsDetailer(bandname=bandname2))
+            survey_name = "pair_%i %s%s" % (pair_time, bandname, bandname2)
 
         observation_reason = f"pairs_{bandname}"
         if bandname2 is not None:
@@ -1553,7 +1569,7 @@ def generate_twilight_near_sun(
     ignore_obs: list[str] = ["DD", "pair", "long", "blob", "greedy", "template", "ToO"],
     science_program: str = SCIENCE_PROGRAM,
     standard_mask_params: dict | None = None,
-    extinction_limit: float = 2,
+    extinction_limit: float | None = 2.0,
 ) -> list[BlobSurvey]:
     """Generate a survey for observing NEO objects in twilight.
 
@@ -1617,7 +1633,7 @@ def generate_twilight_near_sun(
     ignore_obs : `str` or `list` [ `str` ]
         Ignore observations by surveys that include the given substring(s).
     standard_mask_params : `dict` or None
-        A dictionary of additional kwargs to mass to the standard masks.
+        A dictionary of additional kwargs to pass to the standard masks.
     extinction_limit : `float` | None
         The cloud extinction limit to use for cloud masking in the survey
         and queue manager (queue manager via the detailer).
@@ -1634,7 +1650,7 @@ def generate_twilight_near_sun(
         # pair_time * 4 (for the quad)
         standard_mask_params["shadow_minutes"] = ideal_pair_time * 4
 
-    survey_name = "twilight_near_sun"
+    survey_name_base = "twilight_near_sun"
     observation_reason = "twilight_near_sun"
     footprint = ecliptic_area(nside=nside, mask=footprint_mask)
     constant_fp = ConstantFootprint(nside=nside)
@@ -1748,7 +1764,7 @@ def generate_twilight_near_sun(
                 ideal_pair_time=ideal_pair_time,
                 nside=nside,
                 exptime=exptime,
-                survey_name=survey_name,
+                survey_name=f"{survey_name_base} {bandname}",
                 ignore_obs=ignore_obs,
                 dither="night",
                 nexp=1,

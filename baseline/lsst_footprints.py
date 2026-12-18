@@ -34,7 +34,10 @@ from rubin_scheduler.scheduler.utils import (
 from rubin_scheduler.site_models import Almanac
 from rubin_scheduler.utils import DEFAULT_NSIDE
 
-SURVEY_START_MJD = Time("2026-10-15T12:00:00").mjd
+# SURVEY_START_MJD is used for the footprint goals and some basis functions,
+# including the value of the 'night'.
+# The footprint only functions as expected for dates > SURVEY_START_MJD.
+SURVEY_START_MJD = Time("2026-06-29T12:00:00").mjd
 
 
 def get_footprints(
@@ -94,10 +97,6 @@ def get_footprints(
     for key in footprints_hp_array.dtype.names:
         # Don't mask based on bandpasses yet.
         footprints_hp[key] = footprints_hp_array[key]
-
-    # Set up a mask to contain some surveys within this region.
-    footprint_mask = footprints_hp["r"] * 0
-    footprint_mask[np.where(footprints_hp["r"] > 0)] = 1
 
     # Identify pixels for rolling
     roll_indx = np.where((labels == "lowdust") | (labels == "virgo"))[0]
