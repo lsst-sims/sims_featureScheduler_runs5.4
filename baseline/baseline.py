@@ -141,6 +141,7 @@ def run_sched(
     illum_limit: float = 40.0,
     event_table: npt.NDArray | None = None,
     snapshot_dir: str | None = None,
+    initial_obs: ObservationArray | None = None,
 ) -> tuple[ModelObservatory, CoreScheduler, ObservationArray]:
     """Run survey"""
     n_visit_limit = None
@@ -158,6 +159,7 @@ def run_sched(
         band_scheduler=fs,
         event_table=event_table,
         snapshot_dir=snapshot_dir,
+        initial_obs=initial_obs,
     )
 
     return observatory, scheduler, observations
@@ -231,7 +233,7 @@ if __name__ == "__main__":
 
     survey_length = args.survey_length
 
-
+    initial_obs = None
     if len(args.load_visits) > 0:
         # Load previous visits. Should be in opsim format.
         con = sqlite3.connect(args.load_visits)
@@ -247,6 +249,11 @@ if __name__ == "__main__":
         # Patch any bad fwhm
         fwhm_nan = ~np.isfinite(obs["FWHMeff"])
         obs["FWHMeff"][fwhm_nan] = np.nanmean(obs["FWHMeff"])
+
+        # Patch any bad depth
+        m5_nan = ~np.isfinite(obs["fivesigmadepth"])
+        obs["fivesigmadepth"][m5_nan] = 15.
+
         # Make sure night column is good to go
         obs["night"] = np.floor(
             (
@@ -262,6 +269,8 @@ if __name__ == "__main__":
         if survey_length > 365:
             survey_length -= np.max(obs["night"])
 
+        initial_obs = obs
+
     observatory, scheduler, observations = run_sched(
         scheduler,
         observatory,
@@ -271,4 +280,5 @@ if __name__ == "__main__":
         verbose=args.verbose,
         event_table=event_table,
         extra_info=extra_info,
+        initial_obs=initial_obs,
     )
